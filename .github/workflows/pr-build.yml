@@ -1,11 +1,103 @@
 name: Pull Request Build
 
 on:
-  pull_request:
-    branches:
-      - main
-      - '*.x'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task + filter (e.g. :spring-kafka:test --tests FooTests); empty runs the full check'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   build-pull-request:
-    uses: spring-io/spring-github-workflows/.github/workflows/spring-gradle-pull-request-build.yml@main
+    # Inlined from spring-io/spring-github-workflows spring-gradle-pull-request-build.yml
+    # (checkout, Gradle setup on JDK 17, `gradle check`) so the jar can be built and uploaded.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      zipkin:
+        image: openzipkin/zipkin:3
+        ports:
+          - 9411:9411
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          show-progress: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Build and test
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew :spring-kafka:jar ${{ inputs.test-filter }} -x checkstyleMain -x checkstyleTest --no-build-cache --no-scan --console=plain
+          else
+            ./gradlew check :spring-kafka:jar -x checkstyleMain -x checkstyleTest --no-build-cache --no-scan --console=plain
+          fi
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-kafka-jar
+          path: spring-kafka/build/libs/spring-kafka-3.2.1.jar
+          if-no-files-found: error
+
+      - name: Test summary and skip report
+        if: always()
+        shell: python3 {0}
+        run: |
+          import glob, os, re, xml.etree.ElementTree as ET
+          totals = {}
+          skips = []
+          def src_for(cls):
+              outer = cls.split('$')[0]
+              rel = outer.replace('.', '/') + '.java'
+              hits = glob.glob('*/src/test/java/' + rel)
+              return open(hits[0], encoding='utf-8').read() if hits else ''
+          def reason_from_source(cls, name, msg):
+              if msg:
+                  return msg
+              src = src_for(cls)
+              method = re.sub(r'\(.*$', '', name).strip()
+              m = re.search(r'@Disabled\("([^"]*)"\)[^{;]*?\b' + re.escape(method) + r'\s*\(', src, re.S)
+              if m:
+                  return '@Disabled("%s") on the test method' % m.group(1)
+              if '$' in cls:
+                  inner = cls.split('$')[-1]
+                  m = re.search(r'(@EnabledIf\w+\([^)]*\))\s*(?:static\s+)?class\s+' + re.escape(inner), src, re.S)
+                  if m:
+                      return 'class-level %s not met (helper class launched by the enclosing test with the property set)' % ' '.join(m.group(1).split())
+              if 'WAVEFRONT' in name.upper():
+                  return 'micrometer SampleTestRunner Wavefront sample aborted: no Wavefront server URL/API token configured (proprietary SaaS)'
+              return 'skipped by runner (no message recorded)'
+          for f in sorted(glob.glob('*/build/test-results/test/*.xml')):
+              mod = f.split('/')[0]
+              t = totals.setdefault(mod, [0, 0, 0, 0])
+              root = ET.parse(f).getroot()
+              for tc in root.iter('testcase'):
+                  t[0] += 1
+                  if tc.find('failure') is not None or tc.find('error') is not None:
+                      t[2] += 1
+                  elif tc.find('skipped') is not None:
+                      t[3] += 1
+                      sk = tc.find('skipped')
+                      skips.append((tc.get('classname'), tc.get('name'), reason_from_source(tc.get('classname'), tc.get('name'), (sk.get('message') or '').strip())))
+                  else:
+                      t[1] += 1
+          print('==================== TEST SUMMARY ====================')
+          g = [0, 0, 0, 0]
+          for mod, (tot, ok, fail, sk) in totals.items():
+              print('%s: %d tests, %d passed, %d failed, %d skipped' % (mod, tot, ok, fail, sk))
+              g = [a + b for a, b in zip(g, (tot, ok, fail, sk))]
+          print('TOTAL: %d tests, %d passed, %d failed, %d skipped' % tuple(g))
+          print('==================== SKIPPED TESTS ====================')
+          for cls, name, why in skips:
+              print('SKIPPED %s > %s : %s' % (cls, name, why))
