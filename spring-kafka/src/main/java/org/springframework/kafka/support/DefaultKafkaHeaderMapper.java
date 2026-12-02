@@ -66,6 +66,18 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 					"[C"
 			);
 
+	/**
+	 * Types that are never trusted for header deserialization, even when their package is
+	 * trusted, because deserializing them from an untrusted header value has a side
+	 * effect. For example, deserializing a {@code java.lang.Class} loads (and, depending
+	 * on the Jackson version, initializes) the class named by the header value, which is
+	 * not itself subject to the trusted packages check.
+	 * Such headers are returned to the application as a {@link NonTrustedHeaderType}.
+	 */
+	private static final Set<String> UNTRUSTED_TYPES = Set.of(
+					"java.lang.Class"
+			);
+
 	private static final List<String> DEFAULT_TRUSTED_PACKAGES = List.of(
 					"java.lang",
 					"java.net",
@@ -240,6 +252,11 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * If any of the supplied packages is {@code "*"}, all packages are trusted.
 	 * If a class for a non-trusted package is encountered, the header is returned to the
 	 * application with value of type {@link NonTrustedHeaderType}.
+	 * <p>
+	 * {@code java.lang.Class} is never trusted, even if {@code java.lang} or
+	 * {@code "*"} is trusted, because its header value names another class, which would
+	 * otherwise be loaded without being subject to the trusted packages check; such
+	 * headers, and arrays of them, are always returned as a {@link NonTrustedHeaderType}.
 	 * @param packagesToTrust the packages to trust.
 	 */
 	public void addTrustedPackages(String... packagesToTrust) {
@@ -410,6 +427,9 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 		if (TRUSTED_ARRAY_TYPES.contains(requestedType)) {
 			return true;
 		}
+		if (UNTRUSTED_TYPES.contains(elementTypeName(requestedType))) {
+			return false;
+		}
 		String type = requestedType.startsWith("[") ? requestedType.substring(2) : requestedType;
 		if (!this.trustedPackages.isEmpty()) {
 			int lastDot = type.lastIndexOf('.');
@@ -425,6 +445,34 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 			return false;
 		}
 		return true;
+	}
+
+	/**
+	 * Return the name of the innermost element type of the provided type name, unwrapping
+	 * every array notation that {@link ClassUtils#forName(String, ClassLoader)} resolves
+	 * ({@code "java.lang.String[]"}, {@code "[Ljava.lang.String;"} and
+	 * {@code "[[Ljava.lang.String;"}), so that arrays of an untrusted type, at any depth,
+	 * are not trusted either.
+	 * @param typeName the type name.
+	 * @return the element type name.
+	 */
+	private static String elementTypeName(String typeName) {
+		String type = typeName;
+		String previous;
+		do {
+			previous = type;
+			if (type.endsWith("[]")) {
+				type = type.substring(0, type.length() - 2);
+			}
+			else if (type.startsWith("[L") && type.endsWith(";")) {
+				type = type.substring(2, type.length() - 1);
+			}
+			else if (type.startsWith("[")) {
+				type = type.substring(1);
+			}
+		}
+		while (!type.equals(previous));
+		return type;
 	}
 
 	/**
